@@ -1,0 +1,21 @@
+# flox environment manifest for carbon-calc.
+# Docs: https://flox.dev/docs/concepts/manifest/
+# `flox activate` resolves these packages and generates manifest.lock on first run.
+version = 1
+
+[install]
+nodejs.pkg-path = "nodejs_22"
+
+[hook]
+on-activate = '''
+  echo "carbon-calc dev env ready — node $(node --version)"
+  echo "Next: npm install && npm run dev"
+'''
+
+[options]
+systems = [
+  "x86_64-linux",
+  "aarch64-linux",
+  "x86_64-darwin",
+  "aarch64-darwin",
+]
