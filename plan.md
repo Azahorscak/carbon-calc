@@ -1,137 +1,184 @@
 # carbon-calc — Project Plan
 
-A browser-only calculator web app. The user pastes/types text, the app parses it
-into a structured form, runs a calculator function over it, and renders the
-result. Output can be plain text, HTML, or a comparison summary between two
-entries. The actual calculator math and the final output format are intentionally
-deferred — this plan focuses on building the shell and the seams so those pieces
-can drop in later without rework.
+A browser-only calculator web app written in **Go, compiled to WebAssembly**.
+The user pastes/types text, the app parses it into a structured form, runs a
+calculator function over it, and renders the result. Output can be plain text,
+HTML, or a comparison summary between two entries. The actual calculator math and
+the final output format are intentionally deferred — this plan builds the shell
+and the seams so those pieces drop in later without rework.
+
+The Go code follows the idiomatic interface + registry + typed-handler style of
+[`golang/website/cmd/adminapp/main.go`](https://github.com/golang/website/blob/master/cmd/adminapp/main.go):
+small composable units behind interfaces, a registry for pluggable
+implementations, and (for local dev only) a `//go:embed`-backed `net/http` static
+server in the same shape as that file's `main()`.
 
 ## Goals
 
-- Accept free-form **text input** in the browser (no backend).
-- **Parse** that text into a validated, structured intermediate representation (IR).
+- Accept free-form **text input** in the browser.
+- **Parse** it into a validated, structured intermediate representation (IR).
 - Run a **pluggable calculator function** over the IR (developed later).
 - **Render** the result as text, HTML, or a two-entry comparison (chosen later).
-- Keep every "to be determined later" piece behind a stable interface.
+- Run **entirely in the browser** via WASM — no calculation backend.
+- Keep every "to be determined later" piece behind a stable Go interface.
 
 ## Non-goals (for now)
 
-- No server, API, database, or auth — everything runs client-side.
+- No calculation backend — all parse/calculate/render runs client-side in WASM.
 - No real calculation domain logic yet (a placeholder calculator stands in).
 - No final decision on output format — all three paths are kept open.
+- The `cmd/serve` static server is a **dev convenience only** (browsers can't
+  `fetch` a `.wasm` over `file://`); production is static hosting.
 
-## Architecture: a four-stage pipeline
+## Architecture: a four-stage pipeline (compiled to WASM)
 
 ```
-text ──▶ Parser ──▶ ParsedInput ──▶ Calculator ──▶ CalcResult ──▶ Renderer ──▶ output
-        (validate)     (IR)         (pluggable)                   (pluggable)   (text/html)
+            ┌──────────────────────── WASM module (Go) ───────────────────────┐
+text ──▶ JS │ Parser ──▶ ParsedInput ──▶ Calculator ──▶ CalcResult ──▶ Renderer│──▶ output
+  (textarea)│ (validate)    (IR)         (pluggable)                  (pluggable)│  (text/html)
+            └──────────────────────────────────────────────────────────────────┘
 ```
 
-Each stage depends only on the stage interface, not the implementation. The two
-"future" pieces — the calculator and the renderer — are looked up from a
-**registry** so new ones can be added without touching the pipeline or UI.
+Browser JS captures input and calls a function the WASM module exports via
+`syscall/js`. Inside Go, each stage depends only on an interface, and the two
+"future" pieces — calculator and renderer — are looked up from a **registry**, so
+new ones are added without touching the pipeline or the JS glue.
 
 ### Stages
 
-1. **Input capture** — one textarea in single mode; two in comparison mode. A
-   mode toggle switches between them.
-2. **Parser** — turns raw text into `ParsedInput`, or returns structured parse
-   errors. Format-agnostic to start (see "Parsing approach").
-3. **Calculator** — a pure function `(ParsedInput) => CalcResult`. This is the
-   "future developed calculator function." The app only knows the interface.
-4. **Renderer** — a strategy that turns a result (or a pair of results) into
+1. **Input capture (JS/DOM)** — one textarea in single mode; two in comparison
+   mode, with a mode toggle and an output-format selector.
+2. **WASM boundary (`syscall/js`)** — exported functions, e.g.
+   `carbonCalcRun(text, calcID, rendererID)` and
+   `carbonCalcCompare(textA, textB, calcID)`. Returns `{format, content}` or
+   `{errors}`.
+3. **Parser (Go)** — `text → ParsedInput`, or structured parse errors.
+4. **Calculator (Go)** — pure `Calculate(ParsedInput) (CalcResult, error)`. The
+   "future developed calculator function." App only knows the interface.
+5. **Renderer (Go)** — strategy turning a result (or a pair) into
    `RenderedOutput`. Text, HTML, and Comparison are three implementations.
-5. **Output** — the rendered content is written to the result pane.
+6. **Output (JS/DOM)** — writes the rendered text/HTML into the result pane.
 
-## Core interfaces (TypeScript)
+## Core interfaces (Go)
 
 These are the contracts that let the deferred pieces be built independently.
 Names are indicative; exact shapes firm up in M1.
 
-```ts
-// A successful parse yields data; a failed one yields errors.
-type ParseResult =
-  | { ok: true; input: ParsedInput }
-  | { ok: false; errors: ParseError[] };
+```go
+package calc
 
-interface ParsedInput {
-  // Structured IR produced from the raw text. Starts as a simple
-  // key/value record; can grow into a richer model later.
-  fields: Record<string, string | number>;
-  raw: string;
+// ParsedInput is the structured IR produced from raw text. Starts as a simple
+// key/value record; can grow into a richer model later.
+type ParsedInput struct {
+	Fields map[string]string
+	Raw    string
 }
 
-interface CalcResult {
-  // Whatever a calculator produces. Kept generic so any future
-  // calculator fits. Renderers read from this.
-  values: Record<string, number | string>;
-  meta?: Record<string, unknown>;
+type ParseError struct {
+	Line int
+	Msg  string
 }
 
-interface Calculator {
-  id: string;            // registry key, e.g. "placeholder"
-  label: string;         // shown in the UI
-  calculate(input: ParsedInput): CalcResult;
+// CalcResult is whatever a calculator produces — kept generic so any future
+// calculator fits. Renderers read from it.
+type CalcResult struct {
+	Values map[string]any
+	Meta   map[string]any
 }
 
-interface RenderedOutput {
-  format: "text" | "html";
-  content: string;       // text body, or HTML string
+type RenderedOutput struct {
+	Format  string // "text" | "html"
+	Content string
 }
 
-interface Renderer {
-  id: string;            // "text" | "html" | "comparison"
-  label: string;
-  render(results: CalcResult[]): RenderedOutput; // 1 result, or 2 for comparison
+// Calculator is the deferred "future developed" math, behind an interface.
+type Calculator interface {
+	ID() string
+	Label() string
+	Calculate(in ParsedInput) (CalcResult, error)
+}
+
+// Renderer turns one result (or two, for comparison) into output.
+type Renderer interface {
+	ID() string
+	Label() string
+	Render(results []CalcResult) (RenderedOutput, error)
 }
 ```
 
-The pipeline composes these:
+A registry holds the pluggable implementations:
 
-```ts
-function run(text: string, calc: Calculator, renderer: Renderer): RenderedOutput | ParseError[];
+```go
+func RegisterCalculator(c Calculator)
+func Calculator(id string) (Calculator, bool)
+func RegisterRenderer(r Renderer)
+func Renderer(id string) (Renderer, bool)
+```
+
+The pipeline composes them:
+
+```go
+func Run(text, calcID, rendererID string) (RenderedOutput, []ParseError, error)
+func Compare(textA, textB, calcID string) (RenderedOutput, []ParseError, error)
 ```
 
 ## Proposed file layout
 
 ```
 .
-├── index.html
+├── go.mod
 ├── plan.md
 ├── README.md
-├── package.json
-├── tsconfig.json
-├── vite.config.ts
-├── .flox/env/manifest.toml      # dev environment (Node toolchain)
-└── src/
-    ├── main.ts                  # bootstrap + wire UI to pipeline
-    ├── ui/
-    │   ├── app.ts               # DOM scaffolding, mode toggle, render selection
-    │   └── inputs.ts            # single / comparison input components
-    ├── core/
-    │   ├── types.ts             # the interfaces above
-    │   ├── parser.ts            # text → ParsedInput
-    │   ├── pipeline.ts          # parse → calculate → render
-    │   └── registry.ts          # register/look up calculators + renderers
+├── Makefile                     # build wasm, copy wasm_exec.js, run dev server
+├── .flox/env/manifest.toml      # dev environment (Go toolchain)
+├── index.html                   # loads wasm_exec.js + main.wasm, hosts the UI
+├── web/
+│   ├── app.js                   # browser glue: read input → call WASM → show output
+│   ├── styles.css
+│   └── wasm_exec.js             # copied from $(go env GOROOT)/lib/wasm
+├── cmd/
+│   ├── wasm/main.go             # WASM entrypoint: register js.Funcs, wire pipeline
+│   └── serve/main.go            # dev-only //go:embed static server (adminapp pattern)
+└── internal/
+    ├── calc/
+    │   ├── types.go             # the interfaces above
+    │   ├── parser.go            # text → ParsedInput
+    │   ├── pipeline.go          # Run / Compare
+    │   └── registry.go          # register + look up calculators/renderers
     ├── calculators/
-    │   ├── index.ts             # registers available calculators
-    │   └── placeholder.ts       # stub so the app runs end-to-end today
-    ├── renderers/
-    │   ├── text.ts
-    │   ├── html.ts
-    │   └── comparison.ts        # diff/delta summary across two results
-    └── styles.css
+    │   ├── register.go          # registers available calculators
+    │   └── placeholder.go       # stub so the app runs end-to-end today
+    └── renderers/
+        ├── text.go
+        ├── html.go
+        └── comparison.go        # diff/delta summary across two results
 ```
+
+## WASM boundary
+
+`cmd/wasm/main.go` exports the pipeline to JS and blocks forever so the funcs stay
+live:
+
+```go
+func main() {
+	js.Global().Set("carbonCalcRun", js.FuncOf(run))
+	js.Global().Set("carbonCalcCompare", js.FuncOf(compare))
+	select {} // keep the module alive for callbacks
+}
+```
+
+`web/app.js` instantiates the module (`new Go()` from `wasm_exec.js`,
+`WebAssembly.instantiateStreaming`), then calls `carbonCalcRun(...)` on input and
+writes the returned `{format, content}` into the result pane.
 
 ## Parsing approach
 
 Start simple and well-documented, then evolve:
 
-- **v1**: line-based `key: value` (or `key = value`) pairs → `fields` record.
-  Blank lines and `#` comments ignored. Unknown/odd lines become structured
-  parse errors with line numbers.
-- Keep the parser isolated so it can later be swapped for a real grammar
+- **v1**: line-based `key: value` (or `key = value`) pairs → `Fields`. Blank lines
+  and `#` comments ignored. Odd lines become structured `ParseError`s with line
+  numbers.
+- The parser is isolated so it can later be swapped for a real grammar
   (tokenizer + parser) without changing downstream stages.
 
 ## Output modes
@@ -140,45 +187,47 @@ Start simple and well-documented, then evolve:
 - **Comparison**: two inputs → two `CalcResult`s → comparison renderer produces a
   side-by-side / delta summary (per-field difference, percentage change).
 
-The renderer is chosen in the UI; comparison mode simply feeds two results to the
-comparison renderer.
-
 ## Extensibility seams (the deferred pieces)
 
-- **New calculator**: implement `Calculator`, register it in `calculators/index.ts`.
-  No pipeline or UI changes needed.
-- **New output format**: implement `Renderer`, register it. It appears in the
-  format selector automatically.
-- **Comparison logic**: lives entirely in `comparison.ts`; can grow from a flat
-  delta table to richer summaries without affecting other stages.
+- **New calculator**: implement `Calculator`, register it in
+  `internal/calculators/register.go`. No pipeline or JS changes needed.
+- **New output format**: implement `Renderer`, register it; it appears in the
+  format selector.
+- **Comparison logic**: lives entirely in `renderers/comparison.go`; can grow
+  without touching other stages.
 
-## Tech stack (recommended)
+## Tech stack
 
-- **TypeScript** — typed interfaces are the backbone of the pluggable design.
-- **Vite** — fast dev server + static build; zero backend, deploys as static files.
-- **Vanilla DOM** for the UI initially — keeps it light; a framework can be
-  introduced later behind the `ui/` layer if needed.
-- **Vitest** — unit tests for parser, pipeline, and renderers.
-- **flox** — reproducible dev environment (Node toolchain). See README.
+- **Go** — interfaces + registry are the backbone of the pluggable design.
+- **WebAssembly** (`GOOS=js GOARCH=wasm`) — runs the whole pipeline in the browser.
+- **`syscall/js`** — the JS ↔ Go boundary.
+- **Vanilla JS/DOM** glue + `wasm_exec.js` (from the Go toolchain) — no JS build step.
+- **`net/http` + `//go:embed`** — dev-only static server, mirroring the linked
+  `adminapp` pattern. Production is any static host.
+- **`go test`** — unit tests for parser, pipeline, renderers, calculators.
+- **flox** — reproducible Go toolchain. See README.
 
 ## Milestones
 
-- **M0 — Scaffold**: flox env + Vite/TS + `index.html`, empty pipeline, placeholder
-  calculator. App runs and echoes parsed input. *(unblocks everything)*
+- **M0 — Scaffold**: flox env (Go), `go.mod`, `cmd/wasm` + `cmd/serve`,
+  `index.html` + `app.js`, empty pipeline, placeholder calculator. App builds to
+  WASM, serves, and echoes parsed input. *(unblocks everything)*
 - **M1 — Parser**: IR, line-based parser, validation, parse-error reporting, tests.
-- **M2 — Renderers**: text + HTML renderers, format selector in UI.
+- **M2 — Renderers**: text + HTML renderers, format selector in the UI.
 - **M3 — Comparison**: two-input mode + comparison renderer (delta summary).
 - **M4 — Real calculator**: plug in the actual calculator function(s) via the
   registry. *(the "future developed" math)*
 - **M5 — Polish**: styling, error UX, optional `localStorage` persistence, static
-  build/deploy.
+  deploy (e.g. GitHub Pages).
 
 ## Testing strategy
 
-- Parser: fixture-driven (valid inputs, malformed inputs, edge cases).
-- Pipeline: parse → calculate → render wiring with the placeholder calculator.
-- Renderers: snapshot the `RenderedOutput` for known `CalcResult`s.
+- Parser: table-driven tests (valid, malformed, edge cases).
+- Pipeline: `Run`/`Compare` wiring with the placeholder calculator.
+- Renderers: golden-output tests for known `CalcResult`s.
 - Calculators are pure functions, tested independently through the interface.
+- Everything under `internal/` is plain Go and testable without WASM; the WASM
+  layer stays a thin adapter.
 
 ## Open questions (to resolve as the deferred pieces land)
 

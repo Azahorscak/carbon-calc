@@ -4,12 +4,13 @@
 version = 1
 
 [install]
-nodejs.pkg-path = "nodejs_22"
+go.pkg-path = "go"
 
 [hook]
 on-activate = '''
-  echo "carbon-calc dev env ready — node $(node --version)"
-  echo "Next: npm install && npm run dev"
+  echo "carbon-calc dev env ready — $(go version)"
+  echo "Build:  GOOS=js GOARCH=wasm go build -o web/main.wasm ./cmd/wasm"
+  echo "Serve:  go run ./cmd/serve   (then open the printed URL)"
 '''
 
 [options]
